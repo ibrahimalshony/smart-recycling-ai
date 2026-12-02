@@ -74,6 +74,9 @@ const API = {
 };
 
 const MAX_SIZE = 10 * 1024 * 1024;
+const MAX_FUNCTION_PAYLOAD_BYTES = 4 * 1024 * 1024;
+const HISTORY_LIMIT = 1000;
+const HISTORY_STORAGE_KEY = "smart-recycling-history-v1";
 
 const ALLOWED_TYPES = [
   "image/jpeg",
@@ -91,6 +94,55 @@ function formatBytes(bytes) {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
 }
+// Compress an inference copy below Vercel's standard 4.5 MB request limit.
+// The original image remains untouched for preview and filename display.
+async function prepareServerlessUpload(file) {
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    throw new Error("The selected image could not be decoded by this browser.");
+  }
+
+  try {
+    if (bitmap.width * bitmap.height > 25_000_000) {
+      throw new Error("The image dimensions exceed the 25-megapixel safety limit.");
+    }
+
+    const canvas = document.createElement("canvas");
+    const context = canvas.getContext("2d", { alpha: false });
+    if (!context) {
+      throw new Error("Your browser could not prepare the image for upload.");
+    }
+
+    for (const maxEdge of [1600, 1280, 1024]) {
+      const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
+      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+      context.fillStyle = "#ffffff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+
+      for (const quality of [0.90, 0.85, 0.80, 0.75, 0.70, 0.65]) {
+        const blob = await new Promise(resolve => {
+          canvas.toBlob(resolve, "image/jpeg", quality);
+        });
+        if (blob && blob.size <= MAX_FUNCTION_PAYLOAD_BYTES) {
+          const baseName = file.name.replace(/\.[^.]+$/, "") || "recycling-image";
+          return new File([blob], baseName + ".jpg", {
+            type: "image/jpeg",
+            lastModified: file.lastModified
+          });
+        }
+      }
+    }
+
+    throw new Error("The image could not be compressed enough for the free hosting upload limit.");
+  } finally {
+    if (bitmap && typeof bitmap.close === "function") bitmap.close();
+  }
+}
+
 
 function TooltipBox({ active, payload, mode = "percent" }) {
   if (!active || !payload?.length) return null;
@@ -148,9 +200,16 @@ function App() {
     return storedId;
   });
 
-  const [history, setHistory] = useState([]);
+  const [history, setHistory] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(HISTORY_STORAGE_KEY) || "[]");
+      return Array.isArray(saved) ? saved.slice(0, HISTORY_LIMIT) : [];
+    } catch {
+      return [];
+    }
+  });
 
-  const [analyticsLoading, setAnalyticsLoading] = useState(true);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
 
   const [analyticsError, setAnalyticsError] = useState("");
 
@@ -172,72 +231,35 @@ function App() {
   }, [theme]);
 
 
-  // Backend connection and persistent analytics bootstrap
+  // Persist analytics in this browser instead of a serverless filesystem.
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        HISTORY_STORAGE_KEY,
+        JSON.stringify(history.slice(0, HISTORY_LIMIT))
+      );
+      setAnalyticsError("");
+    } catch {
+      setAnalyticsError("Browser storage is full. Export your analytics and clear older records.");
+    }
+  }, [history]);
+
+  // Only the prediction service is remote; analytics remain in this browser.
   async function checkBackend() {
     setApiStatus("checking");
-    setAnalyticsLoading(true);
-    setAnalyticsError("");
-
     try {
       const [healthResponse, classesResponse] = await Promise.all([
         fetch(API.health),
         fetch(API.classes)
       ]);
-
-      if (!healthResponse.ok || !classesResponse.ok) {
-        throw new Error("Backend unavailable");
-      }
-
+      if (!healthResponse.ok || !classesResponse.ok) throw new Error("Backend unavailable");
       const health = await healthResponse.json();
       const classes = await classesResponse.json();
-
-      if (health.status !== "healthy" || !health.model_loaded) {
-        throw new Error("CNN model not ready");
-      }
-
-      if (classes.num_classes !== 5) {
-        throw new Error("Unexpected class configuration");
-      }
-
+      if (health.status !== "healthy" || !health.model_loaded) throw new Error("CNN model not ready");
+      if (classes.num_classes !== 5) throw new Error("Unexpected class configuration");
       setApiStatus("online");
-
-      // Load the saved records belonging to this browser ID.
-      try {
-        const historyResponse = await fetch(
-          `${API.analyticsHistory}?limit=5000&offset=0`,
-          {
-            headers: {
-              "X-Client-ID": clientId
-            }
-          }
-        );
-
-        const historyData = await historyResponse.json();
-
-        if (!historyResponse.ok) {
-          throw new Error(
-            historyData.detail || "Unable to load saved analytics."
-          );
-        }
-
-        if (!Array.isArray(historyData.records)) {
-          throw new Error("Invalid analytics history response.");
-        }
-
-        setHistory(historyData.records);
-
-      } catch (historyError) {
-        setAnalyticsError(
-          historyError.message ||
-          "Unable to load saved analytics from the database."
-        );
-      }
-
     } catch {
       setApiStatus("offline");
-
-    } finally {
-      setAnalyticsLoading(false);
     }
   }
 
@@ -316,8 +338,9 @@ function App() {
     setPrediction(null);
 
     try {
+      const uploadFile = await prepareServerlessUpload(selectedFile);
       const formData = new FormData();
-      formData.append("file", selectedFile);
+      formData.append("file", uploadFile);
 
       const response = await fetch(API.predict, {
         method: "POST",
@@ -359,7 +382,7 @@ function App() {
       setMessage("Classification completed successfully.");
 
       const entry = {
-        id: data.record_id,
+        id: crypto.randomUUID(),
         filename: selectedFile.name,
         predictedClass: data.predicted_class,
         confidence: data.confidence_percent,
@@ -368,7 +391,7 @@ function App() {
         date: data.created_at
       };
 
-      setHistory(previous => [entry, ...previous]);
+      setHistory(previous => [entry, ...previous].slice(0, HISTORY_LIMIT));
       setAnalyticsError("");
 
       setFilterClass("All");
@@ -486,47 +509,20 @@ function App() {
   }
 
 
-  async function clearHistory() {
+  function clearHistory() {
     if (!history.length) return;
 
-    if (
-      !window.confirm(
-        "Permanently delete all saved analytics for this browser? This cannot be undone."
-      )
-    ) {
-      return;
-    }
+    if (!window.confirm(
+      "Permanently delete all analytics saved in this browser? This cannot be undone."
+    )) return;
 
-    setError("");
+    const deletedCount = history.length;
+    setHistory([]);
+    setFilterClass("All");
     setAnalyticsError("");
-
-    try {
-      const response = await fetch(API.analyticsHistory, {
-        method: "DELETE",
-        headers: {
-          "X-Client-ID": clientId
-        }
-      });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(
-          data.detail || "Unable to clear saved analytics."
-        );
-      }
-
-      setHistory([]);
-      setFilterClass("All");
-      setMessage(
-        `Saved analytics cleared successfully (${data.deleted_count} records).`
-      );
-
-    } catch (err) {
-      setAnalyticsError(
-        err.message || "Unable to clear saved analytics."
-      );
-    }
+    setMessage(
+      "Browser analytics cleared successfully (" + deletedCount + " records)."
+    );
   }
 
 
@@ -697,7 +693,7 @@ function App() {
 
 
             <span className="session-label">
-              <span /> LIVE SESSION DATA
+              <span /> BROWSER-SAVED DATA
             </span>
 
           </nav>
@@ -725,7 +721,7 @@ function App() {
                 <KPI
                   title="Total scans"
                   value={totalScans}
-                  subtitle="Current session"
+                  subtitle="Saved in this browser"
                   icon={<ScanLine size={18} />}
                 />
 
