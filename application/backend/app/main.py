@@ -1,0 +1,420 @@
+
+import io
+import os
+import warnings
+
+from contextlib import asynccontextmanager
+from typing import Annotated
+from uuid import UUID
+
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+from fastapi import (
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    Request,
+    UploadFile
+)
+
+from fastapi.middleware.cors import CORSMiddleware
+
+from .model import WasteClassifier
+from .database import initialize_database, save_prediction_record
+from .analytics import router as analytics_router
+
+
+# ============================================================
+# 1. API CONFIGURATION
+# ============================================================
+
+APP_NAME = "Smart Recycling API"
+
+API_VERSION = "1.0.0"
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+
+ALLOWED_IMAGE_FORMATS = {
+    "JPEG",
+    "PNG",
+    "WEBP"
+}
+
+EXPECTED_MIME_TYPES = {
+    "image/jpeg",
+    "image/png",
+    "image/webp"
+}
+
+Image.MAX_IMAGE_PIXELS = 25_000_000
+
+
+# ============================================================
+# 2. CORS CONFIGURATION
+# Development origins; Vite will proxy /api requests.
+# ============================================================
+
+frontend_origins = os.getenv(
+    "FRONTEND_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173"
+)
+
+allowed_origins = [
+    origin.strip()
+    for origin in frontend_origins.split(",")
+    if origin.strip()
+]
+
+
+# ============================================================
+# 3. LOAD MODEL DURING APPLICATION LIFESPAN
+# ============================================================
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+
+    app.state.classifier = None
+
+    try:
+
+        initialize_database()
+
+        print('SQLite analytics database initialized.')
+
+        app.state.classifier = WasteClassifier()
+
+        print(
+            "Smart Recycling CNN V2 loaded successfully."
+        )
+
+        print(
+            "Device:",
+            app.state.classifier.device
+        )
+
+        print(
+            "Classes:",
+            app.state.classifier.classes
+        )
+
+        yield
+
+    finally:
+
+        app.state.classifier = None
+
+        print(
+            "Smart Recycling API shutting down."
+        )
+
+
+# ============================================================
+# 4. INITIALIZE FASTAPI
+# ============================================================
+
+app = FastAPI(
+
+    title=APP_NAME,
+
+    description=(
+        "Five-class image classification API "
+        "powered by Smart Recycling CNN V2."
+    ),
+
+    version=API_VERSION,
+
+    lifespan=lifespan
+)
+
+
+app.add_middleware(
+
+    CORSMiddleware,
+
+    allow_origins=allowed_origins,
+
+    allow_credentials=False,
+
+    allow_methods=[
+        "GET",
+        "POST",
+        "DELETE"
+    ],
+
+    allow_headers=[
+        "Content-Type",
+        "X-Client-ID"
+    ]
+)
+
+app.include_router(analytics_router)
+
+
+
+# ============================================================
+# 5. ROOT ENDPOINT
+# ============================================================
+
+@app.get("/")
+async def root():
+
+    return {
+
+        "application": APP_NAME,
+
+        "version": API_VERSION,
+
+        "message": "Smart Recycling API is running.",
+
+        "documentation": "/docs"
+    }
+
+
+# ============================================================
+# 6. HEALTH ENDPOINT
+# ============================================================
+
+@app.get("/api/health")
+async def health(request: Request):
+
+    classifier = request.app.state.classifier
+
+    return {
+
+        "status": (
+            "healthy"
+            if classifier is not None
+            else "not_ready"
+        ),
+
+        "model_loaded": classifier is not None,
+
+        "model": "CNN Augmentation V2",
+
+        "device": (
+            str(classifier.device)
+            if classifier is not None
+            else None
+        )
+    }
+
+
+# ============================================================
+# 7. SUPPORTED CLASSES ENDPOINT
+# ============================================================
+
+@app.get("/api/classes")
+async def get_classes(request: Request):
+
+    classifier = request.app.state.classifier
+
+    if classifier is None:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Classification model is not ready."
+        )
+
+    return {
+
+        "classes": classifier.classes,
+
+        "num_classes": len(classifier.classes),
+
+        "supports_unknown_detection": False,
+
+        "supported_formats": [
+            "JPEG",
+            "PNG",
+            "WEBP"
+        ]
+    }
+
+
+# ============================================================
+# 8. IMAGE DECODING AND VALIDATION
+# ============================================================
+
+def decode_uploaded_image(content: bytes):
+
+    if not content:
+
+        raise HTTPException(
+            status_code=400,
+            detail="The uploaded file is empty."
+        )
+
+    try:
+
+        with warnings.catch_warnings():
+
+            warnings.simplefilter(
+                "error",
+                Image.DecompressionBombWarning
+            )
+
+            with Image.open(
+                io.BytesIO(content)
+            ) as source:
+
+                actual_format = source.format
+
+                if actual_format not in ALLOWED_IMAGE_FORMATS:
+
+                    raise HTTPException(
+                        status_code=415,
+                        detail=(
+                            "Unsupported image format. "
+                            "Use JPEG, PNG, or WEBP."
+                        )
+                    )
+
+                image = ImageOps.exif_transpose(
+                    source
+                ).convert("RGB")
+
+                image.load()
+
+        return image, actual_format
+
+    except HTTPException:
+        raise
+
+    except Image.DecompressionBombError:
+
+        raise HTTPException(
+            status_code=413,
+            detail="The image dimensions are too large."
+        )
+
+    except Image.DecompressionBombWarning:
+
+        raise HTTPException(
+            status_code=413,
+            detail="The image dimensions are too large."
+        )
+
+    except (
+        UnidentifiedImageError,
+        OSError,
+        ValueError
+    ):
+
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Invalid or corrupted image file."
+            )
+        )
+
+
+# ============================================================
+# 9. PREDICTION ENDPOINT
+# ============================================================
+
+@app.post("/api/predict")
+async def predict_image(
+
+    request: Request,
+
+    client_id: Annotated[
+        str,
+        Header(alias="X-Client-ID")
+    ],
+
+    file: Annotated[
+        UploadFile,
+        File(description="Image to classify")
+    ]
+):
+
+    try:
+        client_id = str(UUID(client_id))
+    except (ValueError, AttributeError, TypeError):
+        raise HTTPException(
+            status_code=400,
+            detail="A valid X-Client-ID UUID header is required."
+        )
+
+    classifier = request.app.state.classifier
+
+    if classifier is None:
+
+        raise HTTPException(
+            status_code=503,
+            detail="Classification model is not ready."
+        )
+
+    try:
+
+        # --------------------------------------------
+        # Read at most 10 MB + 1 byte
+        # --------------------------------------------
+        content = await file.read(
+            MAX_UPLOAD_BYTES + 1
+        )
+
+        if len(content) > MAX_UPLOAD_BYTES:
+
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    "Image exceeds the 10 MB upload limit."
+                )
+            )
+
+        # --------------------------------------------
+        # Decode the actual image format
+        # The MIME header alone is not trusted.
+        # --------------------------------------------
+        image, image_format = (
+            decode_uploaded_image(content)
+        )
+
+        # --------------------------------------------
+        # Run the frozen CNN V2
+        # --------------------------------------------
+        result = classifier.predict(image)
+
+        result["image_format"] = image_format
+
+        result["upload_size_bytes"] = len(content)
+
+        result["scope_note"] = (
+            "This is a closed-set classifier. "
+            "Unsupported materials may still receive "
+            "one of the five known class predictions."
+        )
+
+        # Save prediction to SQLite before confirming success.
+        try:
+            original_filename = file.filename or "uploaded_image"
+
+            safe_filename = os.path.basename(
+                original_filename.replace("\\", "/")
+            ) or "uploaded_image"
+
+            saved_record = save_prediction_record(
+                client_id=client_id,
+                filename=safe_filename,
+                result=result
+            )
+
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    "Prediction was generated but could not be "
+                    "saved to analytics history."
+                )
+            ) from exc
+
+        result["record_id"] = saved_record["id"]
+        result["created_at"] = saved_record["created_at"]
+
+        return result
+
+    finally:
+
+        await file.close()

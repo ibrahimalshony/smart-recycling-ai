@@ -1,0 +1,21 @@
+{
+    "class_to_idx": {
+        "Plastic": 0,
+        "Paper": 1,
+        "Metal": 2,
+        "Glass": 3,
+        "Organic": 4
+    },
+    "idx_to_class": {
+        "0": "Plastic",
+        "1": "Paper",
+        "2": "Metal",
+        "3": "Glass",
+        "4": "Organic"
+    },
+    "image_size": 224,
+    "pixel_range": [
+        0.0,
+        1.0
+    ]
+}

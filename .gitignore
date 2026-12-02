@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# Node and Vite
+node_modules/
+dist/
+.vite/
+coverage/
+npm-debug.log*
+yarn-debug.log*
+
+# Secrets
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+*.pem
+*.key
+secrets.json
+credentials.json
+
+# Runtime files
+*.log
+*.db
+*.sqlite
+*.sqlite3
+application/backend/data/
+
+# Datasets and experiment files
+data/raw/
+data/processed/
+data/splits/
+*.zip
+*.7z
+*.rar
+
+# Notebook and operating system
+.ipynb_checkpoints/
+.DS_Store
+Thumbs.db
+
+# Model checkpoints
+models/*.pt
+models/*.pth
+!models/selected_validation_candidate_v2.pt

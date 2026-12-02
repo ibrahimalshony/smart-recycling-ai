@@ -1,0 +1,13 @@
+{
+    "backend_host": "127.0.0.1",
+    "backend_port": 8000,
+    "api_base_path": "/api",
+    "model": "CNN Augmentation V2",
+    "classes": [
+        "Plastic",
+        "Paper",
+        "Metal",
+        "Glass",
+        "Organic"
+    ]
+}

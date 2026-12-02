@@ -1,0 +1,20 @@
+services:
+  - type: web
+    name: smart-recycling-api
+    runtime: python
+    region: frankfurt
+    plan: 1c-2g
+    rootDir: application/backend
+    buildCommand: pip install --no-cache-dir -r requirements-render.txt && pip install --no-cache-dir torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cpu
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    autoDeploy: true
+    disk:
+      name: smart-recycling-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: DATABASE_PATH
+        value: /var/data/smart_recycling.db
+      - key: FRONTEND_ORIGINS
+        sync: false
