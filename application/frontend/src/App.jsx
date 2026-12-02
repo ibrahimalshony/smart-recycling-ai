@@ -1,5 +1,6 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
+// ONNX classifier is dynamically imported when needed.
 
 import {
   motion,
@@ -62,27 +63,41 @@ const CLASSES = [
   { name: "Organic", color: "#91b95e" }
 ];
 
-const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL || ""
-).replace(/\/+$/, "");
-
-const API = {
-  health: `${API_BASE_URL}/api/health`,
-  classes: `${API_BASE_URL}/api/classes`,
-  predict: `${API_BASE_URL}/api/predict`,
-  analyticsHistory: `${API_BASE_URL}/api/analytics/history`
-};
 
 const MAX_SIZE = 10 * 1024 * 1024;
-const MAX_FUNCTION_PAYLOAD_BYTES = 4 * 1024 * 1024;
-const HISTORY_LIMIT = 1000;
-const HISTORY_STORAGE_KEY = "smart-recycling-history-v1";
 
 const ALLOWED_TYPES = [
   "image/jpeg",
   "image/png",
   "image/webp"
 ];
+
+const HISTORY_STORAGE_KEY = "smart-recycling-history-v1";
+const MAX_HISTORY_RECORDS = 1000;
+
+function readSavedHistory() {
+  try {
+    const saved = JSON.parse(
+      localStorage.getItem(HISTORY_STORAGE_KEY) || "[]"
+    );
+
+    if (!Array.isArray(saved)) return [];
+
+    return saved
+      .filter(item =>
+        item &&
+        typeof item.filename === "string" &&
+        typeof item.predictedClass === "string" &&
+        Number.isFinite(item.confidence) &&
+        Number.isFinite(item.inferenceTime) &&
+        typeof item.date === "string"
+      )
+      .slice(0, MAX_HISTORY_RECORDS);
+
+  } catch {
+    return [];
+  }
+}
 
 
 function materialColor(name) {
@@ -94,55 +109,6 @@ function formatBytes(bytes) {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
 }
-// Compress an inference copy below Vercel's standard 4.5 MB request limit.
-// The original image remains untouched for preview and filename display.
-async function prepareServerlessUpload(file) {
-  let bitmap;
-  try {
-    bitmap = await createImageBitmap(file);
-  } catch {
-    throw new Error("The selected image could not be decoded by this browser.");
-  }
-
-  try {
-    if (bitmap.width * bitmap.height > 25_000_000) {
-      throw new Error("The image dimensions exceed the 25-megapixel safety limit.");
-    }
-
-    const canvas = document.createElement("canvas");
-    const context = canvas.getContext("2d", { alpha: false });
-    if (!context) {
-      throw new Error("Your browser could not prepare the image for upload.");
-    }
-
-    for (const maxEdge of [1600, 1280, 1024]) {
-      const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
-      canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-      canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-      context.fillStyle = "#ffffff";
-      context.fillRect(0, 0, canvas.width, canvas.height);
-      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-
-      for (const quality of [0.90, 0.85, 0.80, 0.75, 0.70, 0.65]) {
-        const blob = await new Promise(resolve => {
-          canvas.toBlob(resolve, "image/jpeg", quality);
-        });
-        if (blob && blob.size <= MAX_FUNCTION_PAYLOAD_BYTES) {
-          const baseName = file.name.replace(/\.[^.]+$/, "") || "recycling-image";
-          return new File([blob], baseName + ".jpg", {
-            type: "image/jpeg",
-            lastModified: file.lastModified
-          });
-        }
-      }
-    }
-
-    throw new Error("The image could not be compressed enough for the free hosting upload limit.");
-  } finally {
-    if (bitmap && typeof bitmap.close === "function") bitmap.close();
-  }
-}
-
 
 function TooltipBox({ active, payload, mode = "percent" }) {
   if (!active || !payload?.length) return null;
@@ -186,30 +152,11 @@ function App() {
 
   const [prediction, setPrediction] = useState(null);
 
-  // Persistent browser identity for analytics partitioning.
-  // This is a client identifier, not authenticated user identity.
-  const [clientId] = useState(() => {
-    const storageKey = "smart-recycling-client-id";
-    let storedId = localStorage.getItem(storageKey);
+  const [history, setHistory] = useState(
+    () => readSavedHistory()
+  );
 
-    if (!storedId) {
-      storedId = crypto.randomUUID();
-      localStorage.setItem(storageKey, storedId);
-    }
-
-    return storedId;
-  });
-
-  const [history, setHistory] = useState(() => {
-    try {
-      const saved = JSON.parse(localStorage.getItem(HISTORY_STORAGE_KEY) || "[]");
-      return Array.isArray(saved) ? saved.slice(0, HISTORY_LIMIT) : [];
-    } catch {
-      return [];
-    }
-  });
-
-  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [analyticsLoading, setAnalyticsLoading] = useState(true);
 
   const [analyticsError, setAnalyticsError] = useState("");
 
@@ -231,41 +178,63 @@ function App() {
   }, [theme]);
 
 
-  // Persist analytics in this browser instead of a serverless filesystem.
-  useEffect(() => {
-    try {
-      localStorage.setItem(
-        HISTORY_STORAGE_KEY,
-        JSON.stringify(history.slice(0, HISTORY_LIMIT))
-      );
-      setAnalyticsError("");
-    } catch {
-      setAnalyticsError("Browser storage is full. Export your analytics and clear older records.");
-    }
-  }, [history]);
-
-  // Only the prediction service is remote; analytics remain in this browser.
-  async function checkBackend() {
+  // ONNX_BROWSER_INFERENCE:
+  // Initialize the local CNN model once at application startup.
+  async function initializeBrowserModel() {
     setApiStatus("checking");
+    setAnalyticsLoading(true);
+    setAnalyticsError("");
+
     try {
-      const [healthResponse, classesResponse] = await Promise.all([
-        fetch(API.health),
-        fetch(API.classes)
-      ]);
-      if (!healthResponse.ok || !classesResponse.ok) throw new Error("Backend unavailable");
-      const health = await healthResponse.json();
-      const classes = await classesResponse.json();
-      if (health.status !== "healthy" || !health.model_loaded) throw new Error("CNN model not ready");
-      if (classes.num_classes !== 5) throw new Error("Unexpected class configuration");
+      const { initializeClassifier } = await import(
+        "./onnxClassifier.js"
+      );
+
+      await initializeClassifier();
       setApiStatus("online");
-    } catch {
+
+    } catch (modelError) {
+      console.error(
+        "Unable to initialize the browser CNN model:",
+        modelError
+      );
+
       setApiStatus("offline");
+      setAnalyticsError(
+        modelError?.message ||
+        "Unable to load the CNN model in this browser."
+      );
+
+    } finally {
+      setAnalyticsLoading(false);
     }
   }
 
   useEffect(() => {
-    checkBackend();
+    initializeBrowserModel();
   }, []);
+
+  // Persist analytics locally on this browser.
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        HISTORY_STORAGE_KEY,
+        JSON.stringify(
+          history.slice(0, MAX_HISTORY_RECORDS)
+        )
+      );
+
+    } catch (storageError) {
+      console.warn(
+        "Unable to persist browser analytics:",
+        storageError
+      );
+
+      setAnalyticsError(
+        "Browser storage is full. Export your analytics and clear older records."
+      );
+    }
+  }, [history]);
 
 
   // Create and clean up image preview
@@ -328,7 +297,7 @@ function App() {
   }
 
 
-  // FastAPI prediction
+  // Browser-side CNN V2 prediction using ONNX Runtime Web.
   async function analyzeImage() {
     if (!selectedFile || loading) return;
 
@@ -338,33 +307,21 @@ function App() {
     setPrediction(null);
 
     try {
-      const uploadFile = await prepareServerlessUpload(selectedFile);
-      const formData = new FormData();
-      formData.append("file", uploadFile);
+      const { predictImage } = await import(
+        "./onnxClassifier.js"
+      );
 
-      const response = await fetch(API.predict, {
-        method: "POST",
-        headers: {
-          "X-Client-ID": clientId
-        },
-        body: formData
-      });
-
-      const data = await response.json();
-
-      if (!response.ok) {
-        throw new Error(data.detail || "Prediction failed.");
-      }
+      const data = await predictImage(selectedFile);
 
       if (
         !data.predicted_class ||
         !Array.isArray(data.probabilities) ||
         data.probabilities.length !== 5 ||
-        !data.record_id ||
-        !data.created_at
+        !Number.isFinite(data.confidence_percent) ||
+        !Number.isFinite(data.inference_time_ms)
       ) {
         throw new Error(
-          "Invalid prediction response or database persistence confirmation."
+          "The browser CNN returned an invalid prediction."
         );
       }
 
@@ -373,13 +330,23 @@ function App() {
         0
       );
 
-      if (Math.abs(probabilitySum - 1) > 0.002) {
-        throw new Error("Invalid probability distribution.");
+      if (
+        Math.abs(probabilitySum - 1) > 0.002 ||
+        !data.probabilities.every(item =>
+          Number.isFinite(item.probability) &&
+          Number.isFinite(item.percentage)
+        )
+      ) {
+        throw new Error(
+          "The CNN returned an invalid probability distribution."
+        );
       }
 
       setPrediction(data);
       setApiStatus("online");
-      setMessage("Classification completed successfully.");
+      setMessage(
+        "Classification completed locally in your browser."
+      );
 
       const entry = {
         id: crypto.randomUUID(),
@@ -388,16 +355,25 @@ function App() {
         confidence: data.confidence_percent,
         inferenceTime: data.inference_time_ms,
         probabilities: data.probabilities,
-        date: data.created_at
+        date: new Date().toISOString()
       };
 
-      setHistory(previous => [entry, ...previous].slice(0, HISTORY_LIMIT));
-      setAnalyticsError("");
+      setHistory(previous => [
+        entry,
+        ...previous
+      ].slice(0, MAX_HISTORY_RECORDS));
 
+      setAnalyticsError("");
       setFilterClass("All");
 
     } catch (err) {
-      setError(err.message || "Unable to contact the backend.");
+      console.error("Browser prediction failed:", err);
+
+      setError(
+        err.message ||
+        "Unable to run the CNN model in this browser."
+      );
+
     } finally {
       setLoading(false);
     }
@@ -512,17 +488,31 @@ function App() {
   function clearHistory() {
     if (!history.length) return;
 
-    if (!window.confirm(
-      "Permanently delete all analytics saved in this browser? This cannot be undone."
-    )) return;
+    if (
+      !window.confirm(
+        "Permanently delete all saved analytics for this browser? This cannot be undone."
+      )
+    ) {
+      return;
+    }
 
-    const deletedCount = history.length;
-    setHistory([]);
-    setFilterClass("All");
+    setError("");
     setAnalyticsError("");
-    setMessage(
-      "Browser analytics cleared successfully (" + deletedCount + " records)."
-    );
+
+    try {
+      localStorage.removeItem(HISTORY_STORAGE_KEY);
+      setHistory([]);
+      setFilterClass("All");
+      setMessage(
+        "Local browser analytics cleared successfully."
+      );
+
+    } catch (storageError) {
+      setAnalyticsError(
+        storageError.message ||
+        "Unable to clear browser analytics."
+      );
+    }
   }
 
 
@@ -560,10 +550,10 @@ function App() {
               <span className="status-dot" />
 
               {apiStatus === "online"
-                ? "Backend Connected"
+                ? "AI Model Ready"
                 : apiStatus === "offline"
-                ? "Backend Offline"
-                : "Connecting..."}
+                ? "AI Model Unavailable"
+                : "Loading AI Model..."}
             </div>
 
 
@@ -693,7 +683,7 @@ function App() {
 
 
             <span className="session-label">
-              <span /> BROWSER-SAVED DATA
+              <span /> LIVE SESSION DATA
             </span>
 
           </nav>
@@ -721,7 +711,7 @@ function App() {
                 <KPI
                   title="Total scans"
                   value={totalScans}
-                  subtitle="Saved in this browser"
+                  subtitle="Current session"
                   icon={<ScanLine size={18} />}
                 />
 
