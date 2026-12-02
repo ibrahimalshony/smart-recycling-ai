@@ -71,25 +71,29 @@ receive one of the five known class predictions.
 
 ## Deployment
 
-The React frontend and FastAPI backend are deployed separately.
-See the deployment instructions added during the deployment process.
+The application uses a zero-cost split deployment for a personal, non-commercial academic project.
 
 ## Deployment Architecture
 
 - Frontend: GitHub Pages using GitHub Actions.
-- Backend: FastAPI hosted as a Render Web Service.
-- Model: CPU-only PyTorch deployment using the selected CNN V2 checkpoint.
-- Database: SQLite stored on a Render persistent disk.
+- Backend: FastAPI on the Vercel Hobby plan (Python runtime).
+- Model: CPU-only PyTorch using the selected CNN Augmentation V2 checkpoint.
+- Analytics: prediction history is stored in each visitor's browser local storage.
+- The backend's temporary SQLite database under `/tmp` is not permanent storage.
 
-### Required GitHub Actions Repository Variable
+### Vercel Project Configuration
 
-Set `VITE_API_BASE_URL` to the public Render API URL,
-for example `https://your-service.onrender.com`.
+Import this repository into Vercel with the repository root as the project root.
+The root `index.py`, `requirements.txt`, `.python-version`, and `vercel.json` configure the FastAPI deployment.
+The model checkpoint and class mapping are included in the function bundle.
 
-### Required Render Environment Variables
+### Connect GitHub Pages to the API
 
-- `DATABASE_PATH=/var/data/smart_recycling.db`
-- `FRONTEND_ORIGINS=https://YOUR_USERNAME.github.io`
+After deploying the backend, add a GitHub Actions repository variable named `VITE_API_BASE_URL` with the Vercel deployment origin, for example `https://your-project.vercel.app` (no trailing slash). Then rerun the GitHub Pages workflow.
 
-The Render service must have a persistent disk mounted at `/var/data`.
-The frontend and backend are deployed separately.
+### Free-tier constraints
+
+- Vercel Hobby has monthly function usage limits. If a limit is reached, API requests may be unavailable until the allowance resets.
+- The frontend accepts image files up to 10 MB and sends a compressed JPEG copy below 4 MB to fit the Vercel function request-body limit.
+- Analytics remain in the current browser and do not synchronize between devices or browsers.
+- This deployment is intended for personal, non-commercial academic demonstration.
