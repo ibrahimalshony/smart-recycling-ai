@@ -57,7 +57,7 @@ Image.MAX_IMAGE_PIXELS = 25_000_000
 
 frontend_origins = os.getenv(
     "FRONTEND_ORIGINS",
-    "http://localhost:5173,http://127.0.0.1:5173"
+    "https://ibrahimalshony.github.io,http://localhost:5173,http://127.0.0.1:5173"
 )
 
 allowed_origins = [
