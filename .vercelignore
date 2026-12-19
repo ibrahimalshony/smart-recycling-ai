@@ -6,3 +6,4 @@ application/backend/**/*.log
 application/backend/**/__pycache__/
 *.ipynb
 render.yaml
+models/selected_validation_candidate_v2.pt

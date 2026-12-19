@@ -1,6 +1,6 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
-// ONNX classifier is dynamically imported when needed.
+// EfficientNet-B0 inference is performed by the FastAPI backend.
 
 import {
   motion,
@@ -72,8 +72,229 @@ const ALLOWED_TYPES = [
   "image/webp"
 ];
 
+// Vercel's standard request-body limit is 4.5 MB.
+// Keep multipart uploads below that limit without changing the
+// existing 10 MB file-selection limit or the original preview.
+const MAX_API_UPLOAD_BYTES = Math.floor(3.75 * 1024 * 1024);
+
+async function prepareApiUploadFile(file) {
+  if (file.size <= MAX_API_UPLOAD_BYTES) {
+    return file;
+  }
+
+  if (typeof createImageBitmap !== "function") {
+    throw new Error(
+      "This browser cannot prepare large images for API upload."
+    );
+  }
+
+  let bitmap;
+
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    throw new Error(
+      "Unable to decode this image for API upload."
+    );
+  }
+
+  try {
+    const maximumEdges = [
+      2048,
+      1792,
+      1536,
+      1280,
+      1024
+    ];
+
+    const qualityLevels = [
+      0.90,
+      0.84,
+      0.78,
+      0.72
+    ];
+
+    const longestEdge = Math.max(
+      bitmap.width,
+      bitmap.height
+    );
+
+    const filenameStem = (
+      file.name.replace(/\.[^.]+$/, "") ||
+      "smart-recycling-upload"
+    );
+
+    for (const maximumEdge of maximumEdges) {
+      const scale = Math.min(
+        1,
+        maximumEdge / longestEdge
+      );
+
+      const width = Math.max(
+        1,
+        Math.round(bitmap.width * scale)
+      );
+
+      const height = Math.max(
+        1,
+        Math.round(bitmap.height * scale)
+      );
+
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+
+      try {
+        const context = canvas.getContext(
+          "2d",
+          { alpha: false }
+        );
+
+        if (!context) {
+          continue;
+        }
+
+        // Composite transparent source pixels against white.
+        context.fillStyle = "#ffffff";
+        context.fillRect(0, 0, width, height);
+
+        context.drawImage(
+          bitmap,
+          0,
+          0,
+          width,
+          height
+        );
+
+        for (const quality of qualityLevels) {
+          const blob = await new Promise(resolve => {
+            canvas.toBlob(
+              resolve,
+              "image/jpeg",
+              quality
+            );
+          });
+
+          if (
+            blob &&
+            blob.size <= MAX_API_UPLOAD_BYTES
+          ) {
+            return new File(
+              [blob],
+              `${filenameStem}.jpg`,
+              {
+                type: "image/jpeg",
+                lastModified: file.lastModified || Date.now()
+              }
+            );
+          }
+        }
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    }
+
+    throw new Error(
+      "Unable to compress this image below the API upload limit. "
+      + "Please choose a smaller image."
+    );
+
+  } finally {
+    bitmap.close?.();
+  }
+}
+
+
 const HISTORY_STORAGE_KEY = "smart-recycling-history-v1";
 const MAX_HISTORY_RECORDS = 1000;
+
+const CLIENT_ID_STORAGE_KEY = "smart-recycling-client-id-v1";
+
+function getApiBaseUrl() {
+  const configured = String(
+    import.meta.env.VITE_API_BASE_URL || ""
+  ).trim();
+
+  if (configured) {
+    let parsed;
+
+    try {
+      parsed = new URL(configured);
+    } catch {
+      throw new Error(
+        "VITE_API_BASE_URL must be a valid backend origin."
+      );
+    }
+
+    const localDevelopmentHost = [
+      "localhost",
+      "127.0.0.1",
+    ].includes(parsed.hostname);
+
+    if (
+      parsed.protocol !== "https:" &&
+      !localDevelopmentHost
+    ) {
+      throw new Error(
+        "The production API URL must use HTTPS."
+      );
+    }
+
+    if (
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      throw new Error(
+        "VITE_API_BASE_URL must contain only the backend origin, "
+        + "without an API path, query or fragment."
+      );
+    }
+
+    return parsed.origin;
+  }
+
+  // Local Vite development uses the existing /api proxy.
+  if (import.meta.env.DEV) {
+    return "";
+  }
+
+  throw new Error(
+    "The production API URL is not configured. "
+    + "Set VITE_API_BASE_URL to the HTTPS FastAPI backend origin."
+  );
+}
+
+function getOrCreateClientId() {
+  const existing = localStorage.getItem(CLIENT_ID_STORAGE_KEY);
+
+  const uuidPattern =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+  if (existing && uuidPattern.test(existing)) {
+    return existing;
+  }
+
+  if (
+    typeof crypto === "undefined" ||
+    typeof crypto.randomUUID !== "function"
+  ) {
+    throw new Error(
+      "This browser cannot create a secure persistent client identifier."
+    );
+  }
+
+  const generated = crypto.randomUUID();
+
+  localStorage.setItem(
+    CLIENT_ID_STORAGE_KEY,
+    generated
+  );
+
+  return generated;
+}
+
 
 function readSavedHistory() {
   try {
@@ -178,31 +399,48 @@ function App() {
   }, [theme]);
 
 
-  // ONNX_BROWSER_INFERENCE:
-  // Initialize the local CNN model once at application startup.
-  async function initializeBrowserModel() {
+  // SERVER_API_INFERENCE:
+  // Check the FastAPI service and approved EfficientNet-B0 readiness.
+  async function initializeBackend() {
     setApiStatus("checking");
     setAnalyticsLoading(true);
     setAnalyticsError("");
 
     try {
-      const { initializeClassifier } = await import(
-        "./onnxClassifier.js"
+      // Confirm browser-local client identity can be persisted.
+      getOrCreateClientId();
+
+      const response = await fetch(
+        `${getApiBaseUrl()}/api/health`
       );
 
-      await initializeClassifier();
+      const health = await response.json().catch(() => ({}));
+
+      if (
+        !response.ok ||
+        health.status !== "healthy" ||
+        health.model_loaded !== true ||
+        !String(health.model || "").toLowerCase().includes("efficientnet")
+      ) {
+        throw new Error(
+          health.detail ||
+          "The EfficientNet API is not ready."
+        );
+      }
+
       setApiStatus("online");
 
-    } catch (modelError) {
+    } catch (apiError) {
       console.error(
-        "Unable to initialize the browser CNN model:",
-        modelError
+        "Unable to initialize the Smart Recycling API:",
+        apiError
       );
 
       setApiStatus("offline");
+
       setAnalyticsError(
-        modelError?.message ||
-        "Unable to load the CNN model in this browser."
+        apiError?.message ||
+        "Unable to connect to the Smart Recycling API."
       );
 
     } finally {
@@ -211,7 +449,7 @@ function App() {
   }
 
   useEffect(() => {
-    initializeBrowserModel();
+    initializeBackend();
   }, []);
 
   // Persist analytics locally on this browser.
@@ -297,7 +535,7 @@ function App() {
   }
 
 
-  // Browser-side CNN V2 prediction using ONNX Runtime Web.
+  // Server-side EfficientNet-B0 prediction through FastAPI.
   async function analyzeImage() {
     if (!selectedFile || loading) return;
 
@@ -307,11 +545,38 @@ function App() {
     setPrediction(null);
 
     try {
-      const { predictImage } = await import(
-        "./onnxClassifier.js"
+      const formData = new FormData();
+
+      const uploadFile = await prepareApiUploadFile(
+        selectedFile
       );
 
-      const data = await predictImage(selectedFile);
+      formData.append(
+        "file",
+        uploadFile,
+        uploadFile.name
+      );
+
+      const response = await fetch(
+        `${getApiBaseUrl()}/api/predict`,
+        {
+          method: "POST",
+          headers: {
+            "X-Client-ID": getOrCreateClientId()
+          },
+          body: formData
+        }
+      );
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        throw new Error(
+          typeof data.detail === "string"
+            ? data.detail
+            : `Prediction request failed with HTTP ${response.status}.`
+        );
+      }
 
       if (
         !data.predicted_class ||
@@ -321,7 +586,7 @@ function App() {
         !Number.isFinite(data.inference_time_ms)
       ) {
         throw new Error(
-          "The browser CNN returned an invalid prediction."
+          "The EfficientNet API returned an invalid prediction."
         );
       }
 
@@ -338,24 +603,25 @@ function App() {
         )
       ) {
         throw new Error(
-          "The CNN returned an invalid probability distribution."
+          "The EfficientNet API returned an invalid probability distribution."
         );
       }
 
       setPrediction(data);
       setApiStatus("online");
       setMessage(
-        "Classification completed locally in your browser."
+        "Classification completed by the Smart Recycling API."
       );
 
       const entry = {
         id: crypto.randomUUID(),
+        recordId: data.record_id ?? null,
         filename: selectedFile.name,
         predictedClass: data.predicted_class,
         confidence: data.confidence_percent,
         inferenceTime: data.inference_time_ms,
         probabilities: data.probabilities,
-        date: new Date().toISOString()
+        date: data.created_at || new Date().toISOString()
       };
 
       setHistory(previous => [
@@ -367,11 +633,11 @@ function App() {
       setFilterClass("All");
 
     } catch (err) {
-      console.error("Browser prediction failed:", err);
+      console.error("Backend prediction failed:", err);
 
       setError(
         err.message ||
-        "Unable to run the CNN model in this browser."
+        "Unable to run the EfficientNet model through the API."
       );
 
     } finally {
@@ -602,11 +868,11 @@ function App() {
 
             <p>
               Intelligent material recognition powered by
-              a custom Convolutional Neural Network.
+              the EfficientNet-B0 image classifier.
             </p>
 
             <div className="hero-tags">
-              <span><Zap size={13} /> CNN V2</span>
+              <span><Zap size={13} /> EfficientNet-B0</span>
               <span><Layers size={13} /> Five classes</span>
               <span><ShieldCheck size={13} /> AI analysis</span>
             </div>
@@ -922,7 +1188,7 @@ function App() {
                 <DashboardCard
                   title="Prediction results"
                   step="02 / OUTPUT"
-                  description="CNN V2 classification and confidence."
+                  description="EfficientNet-B0 classification and confidence."
                   icon={<Activity size={20} />}
                 >
 
@@ -1738,7 +2004,7 @@ function App() {
             <strong>Smart Recycling AI</strong>
           </div>
 
-          <span>Powered by CNN Augmentation V2</span>
+          <span>Powered by EfficientNet-B0</span>
 
           <small>RESEARCH PROTOTYPE · V2.0</small>
 

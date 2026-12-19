@@ -85,7 +85,7 @@ async def lifespan(app: FastAPI):
         app.state.classifier = WasteClassifier()
 
         print(
-            "Smart Recycling CNN V2 loaded successfully."
+            "Smart Recycling EfficientNet-B0 loaded successfully."
         )
 
         print(
@@ -190,7 +190,7 @@ async def health(request: Request):
 
         "model_loaded": classifier is not None,
 
-        "model": "CNN Augmentation V2",
+        "model": "EfficientNet-B0 Transfer V1",
 
         "device": (
             str(classifier.device)
