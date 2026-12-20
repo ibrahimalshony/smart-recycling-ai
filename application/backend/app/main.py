@@ -151,6 +151,31 @@ app.add_middleware(
 app.include_router(analytics_router)
 
 
+# ============================================================
+# 4A. SECURITY RESPONSE HEADERS
+# ============================================================
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    """Apply defensive headers and prevent API responses from being cached."""
+    response = await call_next(request)
+
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Permissions-Policy",
+        "camera=(), microphone=(), geolocation=()",
+    )
+
+    # Prediction and history responses can contain user-scoped data.
+    # Do not allow browsers, CDNs, or intermediaries to cache API responses.
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+
+    return response
+
 
 # ============================================================
 # 5. ROOT ENDPOINT
