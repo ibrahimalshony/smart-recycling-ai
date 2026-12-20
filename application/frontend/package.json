@@ -11,6 +11,7 @@
     "test": "node --test src/history.test.js"
   },
   "dependencies": {
+    "@neon/auth": "^0.9.0",
     "lucide-react": "1.71.0",
     "motion": "14.12.0",
     "react": "^19.3.1",
