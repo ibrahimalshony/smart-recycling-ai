@@ -470,10 +470,10 @@ function App() {
         throw new Error("The analytics API returned invalid history records.");
       }
 
-      setHistory(
+      setHistory(currentHistory =>
         buildHistorySnapshot(
           historyData.records,
-          readSavedHistory(),
+          currentHistory,
           MAX_HISTORY_RECORDS
         )
       );

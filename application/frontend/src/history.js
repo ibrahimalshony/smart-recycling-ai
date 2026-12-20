@@ -74,6 +74,29 @@ export function buildHistorySnapshot(databaseRecords, cachedHistory = [], limit 
     databaseById.set(normalized.recordId, normalized);
   }
 
+  // Preserve cached database records absent from this response as well.
+  // This protects a prediction created while the initial history request
+  // was in flight; the next reload will reconcile it against Neon.
+  for (const cached of cachedHistory) {
+    if (!cached || cached.recordId == null) continue;
+    const cachedId = String(cached.recordId);
+    if (databaseById.has(cachedId)) continue;
+
+    const normalizedCached = normalizeDatabaseHistoryRecord({
+      id: cachedId,
+      filename: cached.filename,
+      predictedClass: cached.predictedClass,
+      confidence: cached.confidence,
+      inferenceTime: cached.inferenceTime,
+      probabilities: cached.probabilities,
+      date: cached.date
+    });
+
+    if (normalizedCached) {
+      databaseById.set(cachedId, normalizedCached);
+    }
+  }
+
   const legacyRecords = cachedHistory
     .filter(item => item && item.recordId == null)
     .map((item, index) => ({
