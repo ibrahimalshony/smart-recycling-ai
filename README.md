@@ -28,7 +28,8 @@ The backend uses ONNX Runtime on CPU.
 
 - FastAPI
 - ONNX Runtime
-- SQLite for instance-local API analytics
+- Neon PostgreSQL for Vercel API prediction history
+- SQLite for local development when PostgreSQL is not configured
 
 ### Frontend
 
@@ -112,10 +113,16 @@ torchvision, and ONNX export tooling are not required by the deployed API.
 
 The frontend maintains browser-local prediction history.
 
-The API also exposes SQLite-based history endpoints. On Vercel, the configured
-SQLite database resides in `/tmp`, which is temporary instance-local storage.
-It must not be treated as durable or globally shared storage across function
-instances or restarts.
+The API also exposes prediction-history endpoints. On Vercel, prediction
+records are stored in Neon PostgreSQL through the Vercel-managed integration
+using the deployment's `DATABASE_URL`.
+
+Preview deployments use isolated Neon branches when Preview Branching is
+enabled. The production deployment uses the configured production branch.
+
+Local development retains SQLite when neither `DATABASE_URL` nor
+`POSTGRES_URL` is configured. The Vercel entrypoint requires PostgreSQL and
+refuses to fall back to instance-local SQLite if the database URL is missing.
 
 ## Connect GitHub Pages to the API
 
@@ -139,7 +146,7 @@ unknown-material detection.
 - The ONNX graph and external weights must be included together.
 - The original `.pt` checkpoint remains a model-development artifact and is
   not required by the ONNX inference runtime.
-- The Vercel function's `/tmp` SQLite database is temporary.
+- The Vercel entrypoint requires the Neon PostgreSQL connection URL and fails closed rather than using temporary instance-local SQLite.
 - The frontend compresses uploaded images before sending them to the API to
   remain within platform request-body constraints.
 

@@ -80,7 +80,7 @@ async def lifespan(app: FastAPI):
 
         initialize_database()
 
-        print('SQLite analytics database initialized.')
+        print("Prediction history database initialized.")
 
         app.state.classifier = WasteClassifier()
 
@@ -387,7 +387,7 @@ async def predict_image(
             "one of the five known class predictions."
         )
 
-        # Save prediction to SQLite before confirming success.
+        # Save prediction to persistent history before confirming success.
         try:
             original_filename = file.filename or "uploaded_image"
 

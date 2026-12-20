@@ -1,7 +1,8 @@
-# Smart Recycling backend — ONNX Runtime CPU inference.
+# Smart Recycling backend — ONNX Runtime CPU inference + PostgreSQL persistence.
 fastapi==0.168.3
 uvicorn[standard]>=0.30,<1.0
 python-multipart==0.0.37
 Pillow==13.0.0
 numpy==2.5.5
 onnxruntime==1.32.0
+psycopg[binary]==3.3.10
