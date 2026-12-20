@@ -293,3 +293,52 @@ def test_expired_neon_jwt_is_rejected(monkeypatch):
         auth.get_authenticated_user_id(f"Bearer {token}")
 
     assert error.value.status_code == 401
+
+
+def test_two_account_owners_cannot_read_or_delete_each_others_history(monkeypatch, tmp_path):
+    _configure_sqlite(monkeypatch, tmp_path)
+    monkeypatch.setenv("AUTH_SCHEMA_ENABLED", "1")
+    database.initialize_database()
+
+    # Deliberately reuse one client UUID: account access must be scoped only
+    # by the verified subject, never by the accompanying browser UUID.
+    shared_client_id = str(uuid4())
+    account_a = database.save_prediction_record(
+        client_id=shared_client_id,
+        user_id="verified-account-a",
+        filename="account-a.png",
+        result=_prediction_result(),
+    )
+    account_b = database.save_prediction_record(
+        client_id=shared_client_id,
+        user_id="verified-account-b",
+        filename="account-b.png",
+        result=_prediction_result(),
+    )
+    anonymous = database.save_prediction_record(
+        client_id=shared_client_id,
+        filename="anonymous.png",
+        result=_prediction_result(),
+    )
+
+    history_a, total_a = database.list_prediction_history(
+        user_id="verified-account-a"
+    )
+    history_b, total_b = database.list_prediction_history(
+        user_id="verified-account-b"
+    )
+    anonymous_history, anonymous_total = database.list_prediction_history(
+        client_id=shared_client_id
+    )
+
+    assert total_a == 1
+    assert [row["id"] for row in history_a] == [account_a["id"]]
+    assert total_b == 1
+    assert [row["id"] for row in history_b] == [account_b["id"]]
+    assert anonymous_total == 1
+    assert [row["id"] for row in anonymous_history] == [anonymous["id"]]
+
+    assert database.delete_prediction_history(user_id="verified-account-a") == 1
+    assert database.list_prediction_history(user_id="verified-account-a")[1] == 0
+    assert database.list_prediction_history(user_id="verified-account-b")[1] == 1
+    assert database.list_prediction_history(client_id=shared_client_id)[1] == 1
