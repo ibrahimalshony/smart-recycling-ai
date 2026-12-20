@@ -1,0 +1,58 @@
+name: Backend Security Checks
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "application/backend/**"
+      - "index.py"
+      - "requirements.txt"
+      - "vercel.json"
+      - ".github/workflows/backend-quality.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "application/backend/**"
+      - "index.py"
+      - "requirements.txt"
+      - "vercel.json"
+      - ".github/workflows/backend-quality.yml"
+  schedule:
+    - cron: "23 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend-quality:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: application/backend/requirements.txt
+
+      - name: Install backend and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r application/backend/requirements.txt
+          python -m pip install pytest httpx pip-audit
+
+      - name: Run backend regression tests
+        env:
+          PYTHONPATH: application/backend
+        run: pytest -q application/backend/tests
+
+      - name: Audit Production runtime dependencies
+        run: pip-audit -r requirements.txt
+
+      - name: Audit backend dependency set
+        run: pip-audit -r application/backend/requirements.txt
