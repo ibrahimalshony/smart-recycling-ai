@@ -1,6 +1,5 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "framework": "fastapi",
   "functions": {
     "index.py": {
       "includeFiles": "models/efficientnet_b0_transfer_v1_opset18.onnx*",
