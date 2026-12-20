@@ -5,7 +5,7 @@ import warnings
 
 from contextlib import asynccontextmanager
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -22,7 +22,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .model import WasteClassifier
 from .database import initialize_database, save_prediction_record
-from .analytics import router as analytics_router
+from .analytics import router as analytics_router, normalize_client_id
+from .auth import get_authenticated_user_id
 
 
 # ============================================================
@@ -144,7 +145,8 @@ app.add_middleware(
 
     allow_headers=[
         "Content-Type",
-        "X-Client-ID"
+        "X-Client-ID",
+        "Authorization"
     ]
 )
 
@@ -343,24 +345,23 @@ async def predict_image(
 
     request: Request,
 
-    client_id: Annotated[
-        str,
-        Header(alias="X-Client-ID")
-    ],
-
     file: Annotated[
         UploadFile,
         File(description="Image to classify")
-    ]
+    ],
+
+    client_id: str | None = Header(default=None, alias="X-Client-ID"),
+
+    authorization: str | None = Header(default=None, alias="Authorization")
 ):
 
-    try:
-        client_id = str(UUID(client_id))
-    except (ValueError, AttributeError, TypeError):
-        raise HTTPException(
-            status_code=400,
-            detail="A valid X-Client-ID UUID header is required."
-        )
+    # A valid JWT always takes precedence over the browser UUID. Invalid
+    # bearer tokens fail closed and can never fall back to anonymous ownership.
+    user_id = get_authenticated_user_id(authorization)
+    if user_id is not None:
+        normalized_client_id = normalize_client_id(client_id) if client_id else str(uuid4())
+    else:
+        normalized_client_id = normalize_client_id(client_id)
 
     classifier = request.app.state.classifier
 
@@ -421,9 +422,10 @@ async def predict_image(
             ) or "uploaded_image"
 
             saved_record = save_prediction_record(
-                client_id=client_id,
+                client_id=normalized_client_id,
                 filename=safe_filename,
-                result=result
+                result=result,
+                user_id=user_id,
             )
 
         except Exception as exc:
