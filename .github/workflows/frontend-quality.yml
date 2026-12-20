@@ -1,0 +1,39 @@
+name: Frontend Quality Checks
+
+on:
+  push:
+    branches:
+      - feature/r10-14-neon-analytics-history
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "application/frontend/**"
+      - ".github/workflows/frontend-quality.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-quality:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: application/frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: application/frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Run history synchronization unit tests
+        run: npm test
+      - name: Run frontend lint
+        run: npm run lint
+      - name: Build production frontend
+        run: npm run build

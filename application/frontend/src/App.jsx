@@ -53,6 +53,11 @@ import {
 } from "lucide-react";
 
 import "./index.css";
+import {
+  buildHistorySnapshot,
+  normalizeDatabaseHistoryRecord,
+  upsertDatabaseHistoryRecord
+} from "./history.js";
 
 
 const CLASSES = [
@@ -377,6 +382,8 @@ function App() {
     () => readSavedHistory()
   );
 
+  const [databaseHistoryTotal, setDatabaseHistoryTotal] = useState(0);
+
   const [analyticsLoading, setAnalyticsLoading] = useState(true);
 
   const [analyticsError, setAnalyticsError] = useState("");
@@ -400,49 +407,87 @@ function App() {
 
 
   // SERVER_API_INFERENCE:
-  // Check the FastAPI service and approved EfficientNet-B0 readiness.
+  // Verify the FastAPI service, then hydrate history from Neon.
   async function initializeBackend() {
     setApiStatus("checking");
     setAnalyticsLoading(true);
     setAnalyticsError("");
 
+    let clientId;
     try {
-      // Confirm browser-local client identity can be persisted.
-      getOrCreateClientId();
-
-      const response = await fetch(
-        `${getApiBaseUrl()}/api/health`
-      );
-
-      const health = await response.json().catch(() => ({}));
+      clientId = getOrCreateClientId();
+      const healthResponse = await fetch(`${getApiBaseUrl()}/api/health`);
+      const health = await healthResponse.json().catch(() => ({}));
 
       if (
-        !response.ok ||
+        !healthResponse.ok ||
         health.status !== "healthy" ||
         health.model_loaded !== true ||
         !String(health.model || "").toLowerCase().includes("efficientnet")
       ) {
+        throw new Error(health.detail || "The EfficientNet API is not ready.");
+      }
+      setApiStatus("online");
+    } catch (apiError) {
+      console.error("Unable to initialize the Smart Recycling API:", apiError);
+      setApiStatus("offline");
+      setDatabaseHistoryTotal(
+        readSavedHistory().filter(item => item.recordId != null).length
+      );
+      setAnalyticsError(
+        apiError?.message || "Unable to connect to the Smart Recycling API."
+      );
+      setAnalyticsLoading(false);
+      return;
+    }
+
+    try {
+      const historyResponse = await fetch(
+        `${getApiBaseUrl()}/api/analytics/history?limit=${MAX_HISTORY_RECORDS}&offset=0`,
+        { headers: { "X-Client-ID": clientId } }
+      );
+      const historyData = await historyResponse.json().catch(() => ({}));
+
+      if (!historyResponse.ok) {
         throw new Error(
-          health.detail ||
-          "The EfficientNet API is not ready."
+          typeof historyData.detail === "string"
+            ? historyData.detail
+            : `History request failed with HTTP ${historyResponse.status}.`
         );
       }
+      if (
+        !Array.isArray(historyData.records) ||
+        !Number.isSafeInteger(historyData.total) ||
+        historyData.total < historyData.records.length
+      ) {
+        throw new Error("The analytics API returned an invalid history response.");
+      }
 
-      setApiStatus("online");
-
-    } catch (apiError) {
-      console.error(
-        "Unable to initialize the Smart Recycling API:",
-        apiError
+      const normalizedRecords = historyData.records.map(
+        normalizeDatabaseHistoryRecord
       );
+      if (normalizedRecords.some(record => record === null)) {
+        throw new Error("The analytics API returned invalid history records.");
+      }
 
-      setApiStatus("offline");
-
+      setHistory(currentHistory =>
+        buildHistorySnapshot(
+          historyData.records,
+          currentHistory,
+          MAX_HISTORY_RECORDS
+        )
+      );
+      setDatabaseHistoryTotal(historyData.total);
+      setAnalyticsError("");
+    } catch (historyError) {
+      console.error("Unable to load persisted prediction history:", historyError);
+      setDatabaseHistoryTotal(
+        readSavedHistory().filter(item => item.recordId != null).length
+      );
       setAnalyticsError(
-        apiError?.message ||
-        "Unable to connect to the Smart Recycling API."
+        "Unable to synchronize history from Neon. Cached browser records remain visible. " +
+        (historyError?.message || "Please refresh after the database is available.")
       );
-
     } finally {
       setAnalyticsLoading(false);
     }
@@ -452,7 +497,7 @@ function App() {
     initializeBackend();
   }, []);
 
-  // Persist analytics locally on this browser.
+  // Persist the synchronized history cache locally on this browser.
   useEffect(() => {
     try {
       localStorage.setItem(
@@ -607,28 +652,42 @@ function App() {
         );
       }
 
+      const databaseRecordId = Number(data.record_id);
+      const predictionDate = data.created_at;
+
+      if (
+        !Number.isSafeInteger(databaseRecordId) ||
+        databaseRecordId <= 0 ||
+        typeof predictionDate !== "string" ||
+        !Number.isFinite(Date.parse(predictionDate))
+      ) {
+        throw new Error(
+          "The prediction API did not confirm a valid saved database record."
+        );
+      }
+
       setPrediction(data);
       setApiStatus("online");
       setMessage(
-        "Classification completed by the Smart Recycling API."
+        "Classification completed and saved to your Neon history."
       );
 
       const entry = {
-        id: crypto.randomUUID(),
-        recordId: data.record_id ?? null,
+        id: `db-${databaseRecordId}`,
+        recordId: String(databaseRecordId),
+        legacyLocal: false,
         filename: selectedFile.name,
         predictedClass: data.predicted_class,
         confidence: data.confidence_percent,
         inferenceTime: data.inference_time_ms,
         probabilities: data.probabilities,
-        date: data.created_at || new Date().toISOString()
+        date: predictionDate
       };
 
-      setHistory(previous => [
-        entry,
-        ...previous
-      ].slice(0, MAX_HISTORY_RECORDS));
-
+      setHistory(previous =>
+        upsertDatabaseHistoryRecord(previous, entry, MAX_HISTORY_RECORDS)
+      );
+      setDatabaseHistoryTotal(previous => previous + 1);
       setAnalyticsError("");
       setFilterClass("All");
 
@@ -646,33 +705,36 @@ function App() {
   }
 
 
-  // Session analytics derived from actual predictions
+  // Neon-backed EfficientNet history drives current analytics.
+  // Legacy browser-only records remain visible but are excluded from charts.
+  const analyticsHistory = history.filter(item => !item.legacyLocal);
+  const legacyLocalHistoryCount = history.filter(
+    item => item.legacyLocal
+  ).length;
+
   const distribution = useMemo(() => {
     return CLASSES.map(material => ({
       name: material.name,
-      count: history.filter(
+      count: analyticsHistory.filter(
         item => item.predictedClass === material.name
       ).length,
       fill: material.color
     }));
-  }, [history]);
+  }, [analyticsHistory]);
 
-
-  const totalScans = history.length;
-
+  const totalScans = analyticsHistory.length;
   const averageConfidence = totalScans
-    ? history.reduce((sum, item) => sum + item.confidence, 0) / totalScans
+    ? analyticsHistory.reduce((sum, item) => sum + item.confidence, 0) / totalScans
     : 0;
-
   const averageInference = totalScans
-    ? history.reduce((sum, item) => sum + item.inferenceTime, 0) / totalScans
+    ? analyticsHistory.reduce((sum, item) => sum + item.inferenceTime, 0) / totalScans
     : 0;
 
   const topClass = [...distribution].sort(
     (a, b) => b.count - a.count
   )[0];
 
-  const trendData = history.slice(0, 12).reverse().map(
+  const trendData = analyticsHistory.slice(0, 12).reverse().map(
     (item, index) => ({
       scan: `#${index + 1}`,
       confidence: Number(item.confidence.toFixed(2))
@@ -680,10 +742,9 @@ function App() {
   );
 
   const classConfidence = CLASSES.map(material => {
-    const items = history.filter(
+    const items = analyticsHistory.filter(
       item => item.predictedClass === material.name
     );
-
     return {
       name: material.name,
       average: items.length
@@ -691,7 +752,7 @@ function App() {
         : 0,
       fill: material.color
     };
-  }).filter(item => history.some(
+  }).filter(item => analyticsHistory.some(
     record => record.predictedClass === item.name
   ));
 
@@ -718,7 +779,8 @@ function App() {
       "Filename",
       "Predicted Class",
       "Confidence Percent",
-      "Inference Time Ms"
+      "Inference Time Ms",
+      "Source"
     ];
 
     const rows = history.map(item => [
@@ -726,7 +788,8 @@ function App() {
       item.filename,
       item.predictedClass,
       item.confidence,
-      item.inferenceTime
+      item.inferenceTime,
+      item.legacyLocal ? "Legacy browser archive" : "Neon PostgreSQL"
     ]);
 
     const csv = [
@@ -751,12 +814,13 @@ function App() {
   }
 
 
-  function clearHistory() {
-    if (!history.length) return;
+  async function clearHistory() {
+    if (!history.length && databaseHistoryTotal === 0) return;
 
     if (
       !window.confirm(
-        "Permanently delete all saved analytics for this browser? This cannot be undone."
+        "Permanently delete all saved prediction history for this browser from Neon, " +
+        "and remove older browser-only archive records? This cannot be undone."
       )
     ) {
       return;
@@ -764,20 +828,47 @@ function App() {
 
     setError("");
     setAnalyticsError("");
+    setAnalyticsLoading(true);
 
     try {
+      const response = await fetch(
+        `${getApiBaseUrl()}/api/analytics/history`,
+        {
+          method: "DELETE",
+          headers: { "X-Client-ID": getOrCreateClientId() }
+        }
+      );
+      const data = await response.json().catch(() => ({}));
+
+      if (
+        !response.ok ||
+        data.success !== true ||
+        !Number.isSafeInteger(data.deleted_count) ||
+        data.deleted_count < 0
+      ) {
+        throw new Error(
+          typeof data.detail === "string"
+            ? data.detail
+            : `History deletion failed with HTTP ${response.status}.`
+        );
+      }
+
+      // Clear local archive only after Neon confirms deletion.
       localStorage.removeItem(HISTORY_STORAGE_KEY);
       setHistory([]);
+      setDatabaseHistoryTotal(0);
       setFilterClass("All");
       setMessage(
-        "Local browser analytics cleared successfully."
+        `Deleted ${data.deleted_count} database records and cleared browser-only history.`
       );
-
-    } catch (storageError) {
+    } catch (deleteError) {
+      console.error("Unable to delete saved prediction history:", deleteError);
       setAnalyticsError(
-        storageError.message ||
-        "Unable to clear browser analytics."
+        "History was not cleared. " +
+        (deleteError?.message || "The database did not confirm deletion.")
       );
+    } finally {
+      setAnalyticsLoading(false);
     }
   }
 
@@ -1496,7 +1587,7 @@ function App() {
                   <button
                     className="danger-button"
                     onClick={clearHistory}
-                    disabled={!history.length}
+                    disabled={(!history.length && databaseHistoryTotal === 0) || analyticsLoading || apiStatus !== "online"}
                   >
                     <Trash2 size={15} />
                     Clear
@@ -1817,8 +1908,8 @@ function App() {
 
 
                     <DashboardCard
-                      title="Session insights"
-                      description="Statistics from your current session."
+                      title="Saved history insights"
+                      description="Statistics from database-backed EfficientNet predictions."
                       icon={<Sparkles size={18} />}
                     >
 
@@ -1843,16 +1934,20 @@ function App() {
 
                         <Insight
                           label="Highest confidence"
-                          value={`${Math.max(
-                            ...history.map(item => item.confidence)
-                          ).toFixed(2)}%`}
+                          value={analyticsHistory.length
+                            ? `${Math.max(
+                              ...analyticsHistory.map(item => item.confidence)
+                            ).toFixed(2)}%`
+                            : "—"}
                         />
 
                         <Insight
                           label="Lowest confidence"
-                          value={`${Math.min(
-                            ...history.map(item => item.confidence)
-                          ).toFixed(2)}%`}
+                          value={analyticsHistory.length
+                            ? `${Math.min(
+                              ...analyticsHistory.map(item => item.confidence)
+                            ).toFixed(2)}%`
+                            : "—"}
                         />
 
                       </div>
@@ -1877,7 +1972,9 @@ function App() {
 
                     <div className="history-toolbar">
 
-                      <span>{filteredHistory.length} records</span>
+                      <span>
+                        {filteredHistory.length} visible · {databaseHistoryTotal.toLocaleString()} saved in Neon
+                      </span>
 
                       <select
                         value={filterClass}
@@ -1928,6 +2025,11 @@ function App() {
                             <span className="history-filename">
                               <FileImage size={15} />
                               {item.filename}
+                              {item.legacyLocal && (
+                                <small className="history-source-tag">
+                                  Legacy local archive
+                                </small>
+                              )}
                             </span>
 
                             <span className="history-class">
@@ -1981,12 +2083,23 @@ function App() {
                 </div>
               )}
 
+              {legacyLocalHistoryCount > 0 && (
+                <div className="analytics-disclaimer">
+                  <Info size={17} />
+                  {legacyLocalHistoryCount} older browser-only record(s) are preserved
+                  in the history archive. They are excluded from the Neon-backed
+                  EfficientNet charts because their model source cannot be verified.
+                </div>
+              )}
+
               <div className="analytics-disclaimer">
                 <ShieldCheck size={17} />
-                Analytics are persistently stored in the database for this browser.
+                New predictions are persistently stored in Neon PostgreSQL for this
+                browser's anonymous identifier. Charts summarize the latest
+                {MAX_HISTORY_RECORDS.toLocaleString()} database-backed records loaded.
                 They represent classification activity, not validation accuracy
-                or model performance measurements.
-                This browser identifier is not an authenticated account.
+                or model performance measurements. This browser identifier is not
+                an authenticated account.
               </div>
 
             </motion.div>
