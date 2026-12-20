@@ -58,6 +58,13 @@ import {
   normalizeDatabaseHistoryRecord,
   upsertDatabaseHistoryRecord
 } from "./history.js";
+import AccountPanel from "./AccountPanel.jsx";
+import {
+  authClient,
+  authEnabled,
+  getAuthAccessToken,
+  getAuthSessionUser
+} from "./auth.js";
 
 
 const CLASSES = [
@@ -379,7 +386,7 @@ function App() {
   const [prediction, setPrediction] = useState(null);
 
   const [history, setHistory] = useState(
-    () => readSavedHistory()
+    () => authEnabled ? [] : readSavedHistory()
   );
 
   const [databaseHistoryTotal, setDatabaseHistoryTotal] = useState(0);
@@ -397,6 +404,9 @@ function App() {
   const [message, setMessage] = useState("");
 
   const [filterClass, setFilterClass] = useState("All");
+  const [authUser, setAuthUser] = useState(null);
+  const [authLoading, setAuthLoading] = useState(authEnabled);
+  const [accountPanelOpen, setAccountPanelOpen] = useState(false);
 
 
   // Theme preference
@@ -408,14 +418,20 @@ function App() {
 
   // SERVER_API_INFERENCE:
   // Verify the FastAPI service, then hydrate history from Neon.
-  async function initializeBackend() {
+  async function getIdentityHeaders(identityUser = authUser) {
+    if (identityUser) {
+      const token = await getAuthAccessToken();
+      return { Authorization: "Bearer " + token };
+    }
+    return { "X-Client-ID": getOrCreateClientId() };
+  }
+
+  async function initializeBackend(identityUser = authUser) {
     setApiStatus("checking");
     setAnalyticsLoading(true);
     setAnalyticsError("");
 
-    let clientId;
     try {
-      clientId = getOrCreateClientId();
       const healthResponse = await fetch(`${getApiBaseUrl()}/api/health`);
       const health = await healthResponse.json().catch(() => ({}));
 
@@ -431,8 +447,10 @@ function App() {
     } catch (apiError) {
       console.error("Unable to initialize the Smart Recycling API:", apiError);
       setApiStatus("offline");
+      const fallbackHistory = identityUser ? [] : readSavedHistory();
+      setHistory(fallbackHistory);
       setDatabaseHistoryTotal(
-        readSavedHistory().filter(item => item.recordId != null).length
+        fallbackHistory.filter(item => item.recordId != null).length
       );
       setAnalyticsError(
         apiError?.message || "Unable to connect to the Smart Recycling API."
@@ -444,7 +462,7 @@ function App() {
     try {
       const historyResponse = await fetch(
         `${getApiBaseUrl()}/api/analytics/history?limit=${MAX_HISTORY_RECORDS}&offset=0`,
-        { headers: { "X-Client-ID": clientId } }
+        { headers: await getIdentityHeaders(identityUser) }
       );
       const historyData = await historyResponse.json().catch(() => ({}));
 
@@ -470,10 +488,11 @@ function App() {
         throw new Error("The analytics API returned invalid history records.");
       }
 
-      setHistory(currentHistory =>
+      // Account history never includes browser-local or anonymous records.
+      setHistory(
         buildHistorySnapshot(
           historyData.records,
-          currentHistory,
+          identityUser ? [] : readSavedHistory(),
           MAX_HISTORY_RECORDS
         )
       );
@@ -481,11 +500,13 @@ function App() {
       setAnalyticsError("");
     } catch (historyError) {
       console.error("Unable to load persisted prediction history:", historyError);
+      const fallbackHistory = identityUser ? [] : readSavedHistory();
+      setHistory(fallbackHistory);
       setDatabaseHistoryTotal(
-        readSavedHistory().filter(item => item.recordId != null).length
+        fallbackHistory.filter(item => item.recordId != null).length
       );
       setAnalyticsError(
-        "Unable to synchronize history from Neon. Cached browser records remain visible. " +
+        (identityUser ? "Unable to synchronize account history. " : "Unable to synchronize browser history. ") +
         (historyError?.message || "Please refresh after the database is available.")
       );
     } finally {
@@ -494,11 +515,42 @@ function App() {
   }
 
   useEffect(() => {
-    initializeBackend();
+    let cancelled = false;
+
+    async function initializeApplication() {
+      let restoredUser = null;
+
+      if (authClient) {
+        setAuthLoading(true);
+        try {
+          restoredUser = await getAuthSessionUser();
+          if (!cancelled) setAuthUser(restoredUser);
+        } catch (sessionError) {
+          console.warn("Unable to restore the account session:", sessionError);
+          if (!cancelled) setAuthUser(null);
+        } finally {
+          if (!cancelled) setAuthLoading(false);
+        }
+      }
+
+      if (!cancelled) {
+        await initializeBackend(restoredUser);
+      }
+    }
+
+    initializeApplication();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  // Persist the synchronized history cache locally on this browser.
+  // Persist only anonymous browser history. Account rows stay out of this cache.
   useEffect(() => {
+    // Wait until session restoration and the corresponding server history
+    // hydration finish. Otherwise the initial empty state could erase the
+    // existing anonymous archive on a shared device.
+    if (authUser || authLoading || analyticsLoading) return;
+
     try {
       localStorage.setItem(
         HISTORY_STORAGE_KEY,
@@ -517,7 +569,7 @@ function App() {
         "Browser storage is full. Export your analytics and clear older records."
       );
     }
-  }, [history]);
+  }, [history, authUser, authLoading, analyticsLoading]);
 
 
   // Create and clean up image preview
@@ -606,9 +658,7 @@ function App() {
         `${getApiBaseUrl()}/api/predict`,
         {
           method: "POST",
-          headers: {
-            "X-Client-ID": getOrCreateClientId()
-          },
+          headers: await getIdentityHeaders(authUser),
           body: formData
         }
       );
@@ -819,8 +869,9 @@ function App() {
 
     if (
       !window.confirm(
-        "Permanently delete all saved prediction history for this browser from Neon, " +
-        "and remove older browser-only archive records? This cannot be undone."
+        authUser
+          ? "Permanently delete all prediction history saved to your account? This cannot be undone."
+          : "Permanently delete this browser's saved prediction history from Neon and remove older browser-only archive records? This cannot be undone."
       )
     ) {
       return;
@@ -835,7 +886,7 @@ function App() {
         `${getApiBaseUrl()}/api/analytics/history`,
         {
           method: "DELETE",
-          headers: { "X-Client-ID": getOrCreateClientId() }
+          headers: await getIdentityHeaders(authUser)
         }
       );
       const data = await response.json().catch(() => ({}));
@@ -854,12 +905,14 @@ function App() {
       }
 
       // Clear local archive only after Neon confirms deletion.
-      localStorage.removeItem(HISTORY_STORAGE_KEY);
+      if (!authUser) localStorage.removeItem(HISTORY_STORAGE_KEY);
       setHistory([]);
       setDatabaseHistoryTotal(0);
       setFilterClass("All");
       setMessage(
-        `Deleted ${data.deleted_count} database records and cleared browser-only history.`
+        authUser
+          ? "Deleted " + data.deleted_count + " account prediction records."
+          : "Deleted " + data.deleted_count + " browser records and cleared the browser-only archive."
       );
     } catch (deleteError) {
       console.error("Unable to delete saved prediction history:", deleteError);
@@ -873,11 +926,41 @@ function App() {
   }
 
 
+  async function handleAuthenticatedUser(user) {
+    setAuthUser(user);
+    setPrediction(null);
+    setAccountPanelOpen(false);
+    setAuthLoading(false);
+    await initializeBackend(user);
+  }
+
+  async function handleAccountSignOut() {
+    setAuthUser(null);
+    setPrediction(null);
+    setAccountPanelOpen(false);
+    const anonymousArchive = readSavedHistory();
+    setHistory(anonymousArchive);
+    setDatabaseHistoryTotal(
+      anonymousArchive.filter(item => item.recordId != null).length
+    );
+    await initializeBackend(null);
+  }
+
+
   return (
 
     <div className={`app-shell ${theme}`}>
 
       {/* HEADER */}
+      {accountPanelOpen && authEnabled && (
+        <AccountPanel
+          user={authUser}
+          onClose={() => setAccountPanelOpen(false)}
+          onAuthenticated={handleAuthenticatedUser}
+          onSignedOut={handleAccountSignOut}
+        />
+      )}
+
       <header className="topbar">
 
         <div className="topbar-inner">
@@ -902,6 +985,22 @@ function App() {
 
 
           <div className="header-actions">
+
+            {authEnabled && (
+              <button
+                className="account-toggle"
+                type="button"
+                onClick={() => setAccountPanelOpen(true)}
+                disabled={authLoading}
+                title="Manage your account"
+              >
+                {authLoading
+                  ? "Loading account…"
+                  : authUser
+                  ? (authUser.name || authUser.email || "Account")
+                  : "Sign in"}
+              </button>
+            )}
 
             <div className={`api-status ${apiStatus}`}>
               <span className="status-dot" />
