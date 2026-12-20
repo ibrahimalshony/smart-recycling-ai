@@ -2475,3 +2475,21 @@ select:focus-visible,
   }
 
 }
+
+
+/* Clearly distinguish browser-only history retained during database migration. */
+.history-source-tag {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  background: var(--surface-soft, transparent);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.4;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
