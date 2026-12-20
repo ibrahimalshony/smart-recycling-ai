@@ -19,6 +19,9 @@ on:
       - "requirements.txt"
       - "vercel.json"
       - ".github/workflows/backend-quality.yml"
+  schedule:
+    - cron: "23 7 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -48,5 +51,8 @@ jobs:
           PYTHONPATH: application/backend
         run: pytest -q application/backend/tests
 
-      - name: Audit backend dependencies
+      - name: Audit Production runtime dependencies
+        run: pip-audit -r requirements.txt
+
+      - name: Audit backend dependency set
         run: pip-audit -r application/backend/requirements.txt
