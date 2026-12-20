@@ -2,9 +2,6 @@
 .git
 .github/
 
-# Frontend is deployed separately through GitHub Pages
-application/frontend/
-
 # Local databases and logs
 application/backend/data/
 application/backend/**/*.log
