@@ -2,12 +2,14 @@
     "backend_host": "127.0.0.1",
     "backend_port": 8000,
     "api_base_path": "/api",
-    "model": "CNN Augmentation V2",
+    "model": "EfficientNet-B0 Transfer V1",
     "classes": [
         "Plastic",
         "Paper",
         "Metal",
         "Glass",
         "Organic"
-    ]
+    ],
+    "inference_runtime": "ONNX Runtime",
+    "device": "CPU"
 }

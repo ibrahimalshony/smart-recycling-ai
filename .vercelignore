@@ -1,9 +1,24 @@
+# Repository and development metadata
 .git
 .github/
+
+# Frontend is deployed separately through GitHub Pages
 application/frontend/
+
+# Local databases and logs
 application/backend/data/
 application/backend/**/*.log
 application/backend/**/__pycache__/
+
+# Notebooks and alternate deployment configuration
 *.ipynb
 render.yaml
+
+# Training and validation checkpoints are not needed for ONNX inference
 models/selected_validation_candidate_v2.pt
+models/efficientnet_b0_transfer_v1/releases/efficientnet_b0_candidate_20261218T052108Z/stage2_best_macro_f1.pt
+models/**/*.pt
+
+# Legacy PyTorch classifier is retained in GitHub for development,
+# but the ONNX-backed Vercel runtime does not require it.
+application/backend/app/efficientnet_classifier.py

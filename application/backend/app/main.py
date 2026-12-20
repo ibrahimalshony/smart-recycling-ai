@@ -119,7 +119,7 @@ app = FastAPI(
 
     description=(
         "Five-class image classification API "
-        "powered by Smart Recycling CNN V2."
+        "powered by EfficientNet-B0 Transfer V1 using ONNX Runtime on CPU."
     ),
 
     version=API_VERSION,
@@ -373,7 +373,7 @@ async def predict_image(
         )
 
         # --------------------------------------------
-        # Run the frozen CNN V2
+        # Run the frozen EfficientNet-B0 model using ONNX Runtime.
         # --------------------------------------------
         result = classifier.predict(image)
 

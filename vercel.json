@@ -3,7 +3,7 @@
   "framework": "fastapi",
   "functions": {
     "index.py": {
-      "includeFiles": "models/efficientnet_b0_transfer_v1/releases/efficientnet_b0_candidate_20261218T052108Z/stage2_best_macro_f1.pt",
+      "includeFiles": "models/efficientnet_b0_transfer_v1_opset18.onnx*",
       "maxDuration": 300
     }
   }
