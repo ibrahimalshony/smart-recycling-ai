@@ -212,3 +212,84 @@ def test_history_owner_prefers_verified_user_and_preserves_anonymous_uuid(monkey
         "user_id": "verified-user",
         "client_id": None,
     }
+
+
+def test_non_bearer_authorization_is_rejected(monkeypatch):
+    monkeypatch.delenv("AUTH_REQUIRED", raising=False)
+
+    with pytest.raises(HTTPException) as error:
+        auth.get_authenticated_user_id("Basic not-a-bearer-token")
+
+    assert error.value.status_code == 401
+    assert error.value.headers["WWW-Authenticate"] == "Bearer"
+
+
+def test_jwks_service_unavailable_returns_503(monkeypatch):
+    monkeypatch.setenv("AUTH_SCHEMA_ENABLED", "1")
+    monkeypatch.delenv("AUTH_REQUIRED", raising=False)
+    monkeypatch.setenv("NEON_AUTH_BASE_URL", "https://auth.example.neon.tech/neondb/auth")
+    monkeypatch.setenv("NEON_AUTH_JWKS_URL", "https://auth.example.neon.tech/neondb/auth/.well-known/jwks.json")
+
+    class UnavailableJwksClient:
+        def get_signing_key_from_jwt(self, token):
+            raise auth.PyJWKClientConnectionError("JWKS endpoint unavailable")
+
+    monkeypatch.setattr(auth, "_jwks_client", lambda _url: UnavailableJwksClient())
+
+    with pytest.raises(HTTPException) as error:
+        auth.get_authenticated_user_id("Bearer syntactically-valid-enough")
+
+    assert error.value.status_code == 503
+
+
+def test_empty_subject_is_rejected(monkeypatch):
+    private_key = Ed25519PrivateKey.generate()
+    public_key = private_key.public_key()
+
+    class FakeJwksClient:
+        def get_signing_key_from_jwt(self, token):
+            return SimpleNamespace(key=public_key)
+
+    monkeypatch.setenv("AUTH_SCHEMA_ENABLED", "1")
+    monkeypatch.delenv("AUTH_REQUIRED", raising=False)
+    monkeypatch.setenv("NEON_AUTH_BASE_URL", "https://auth.example.neon.tech/neondb/auth")
+    monkeypatch.setenv("NEON_AUTH_JWKS_URL", "https://auth.example.neon.tech/neondb/auth/.well-known/jwks.json")
+    monkeypatch.setattr(auth, "_jwks_client", lambda _url: FakeJwksClient())
+
+    token = _make_signed_token(private_key, subject="   ")
+    with pytest.raises(HTTPException) as error:
+        auth.get_authenticated_user_id(f"Bearer {token}")
+
+    assert error.value.status_code == 401
+
+
+def test_expired_neon_jwt_is_rejected(monkeypatch):
+    private_key = Ed25519PrivateKey.generate()
+    public_key = private_key.public_key()
+    now = datetime.now(timezone.utc)
+
+    class FakeJwksClient:
+        def get_signing_key_from_jwt(self, token):
+            return SimpleNamespace(key=public_key)
+
+    monkeypatch.setenv("AUTH_SCHEMA_ENABLED", "1")
+    monkeypatch.delenv("AUTH_REQUIRED", raising=False)
+    monkeypatch.setenv("NEON_AUTH_BASE_URL", "https://auth.example.neon.tech/neondb/auth")
+    monkeypatch.setenv("NEON_AUTH_JWKS_URL", "https://auth.example.neon.tech/neondb/auth/.well-known/jwks.json")
+    monkeypatch.setattr(auth, "_jwks_client", lambda _url: FakeJwksClient())
+
+    token = jwt.encode(
+        {
+            "sub": "neon-user-expired",
+            "iss": "https://auth.example.neon.tech/neondb/auth",
+            "iat": now - timedelta(minutes=10),
+            "exp": now - timedelta(minutes=5),
+        },
+        private_key,
+        algorithm="EdDSA",
+    )
+
+    with pytest.raises(HTTPException) as error:
+        auth.get_authenticated_user_id(f"Bearer {token}")
+
+    assert error.value.status_code == 401
