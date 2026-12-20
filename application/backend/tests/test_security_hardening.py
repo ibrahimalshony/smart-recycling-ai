@@ -1,26 +1,40 @@
 """Regression tests for API response hardening and upload validation."""
 
+import asyncio
 import io
 from uuid import UUID
 
+import httpx
 import pytest
 from fastapi import HTTPException
-from fastapi.testclient import TestClient
 from PIL import Image
 
 from app.analytics import normalize_client_id
 from app.main import app, decode_uploaded_image
 
 
-@pytest.fixture
-def client():
-    # Avoid the lifespan hook: these tests do not need a live database or model.
+@pytest.fixture(autouse=True)
+def classifier_not_ready():
+    # Keep API route tests independent of Neon and the ONNX model lifecycle.
     app.state.classifier = None
-    return TestClient(app)
 
 
-def test_api_responses_include_security_and_no_store_headers(client):
-    response = client.get("/api/health")
+def request_api(method: str, path: str) -> httpx.Response:
+    """Exercise the ASGI app without starting its database/model lifespan."""
+
+    async def send_request() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+        ) as client:
+            return await client.request(method, path)
+
+    return asyncio.run(send_request())
+
+
+def test_api_responses_include_security_and_no_store_headers():
+    response = request_api("GET", "/api/health")
 
     assert response.status_code == 200
     assert response.json()["status"] == "not_ready"
@@ -34,8 +48,8 @@ def test_api_responses_include_security_and_no_store_headers(client):
     assert response.headers["pragma"] == "no-cache"
 
 
-def test_security_headers_also_apply_to_root_response(client):
-    response = client.get("/")
+def test_security_headers_also_apply_to_root_response():
+    response = request_api("GET", "/")
 
     assert response.status_code == 200
     assert response.headers["x-content-type-options"] == "nosniff"
@@ -43,8 +57,8 @@ def test_security_headers_also_apply_to_root_response(client):
     assert response.headers["referrer-policy"] == "no-referrer"
 
 
-def test_analytics_api_requires_client_identifier(client):
-    response = client.get("/api/analytics/history")
+def test_analytics_api_requires_client_identifier():
+    response = request_api("GET", "/api/analytics/history")
 
     assert response.status_code == 422
     assert response.headers["cache-control"] == "no-store"
