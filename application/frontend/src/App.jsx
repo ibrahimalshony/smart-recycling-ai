@@ -1497,7 +1497,7 @@ function App() {
                   <div>
                     <span>MODEL CAPABILITIES</span>
                     <h2>Five materials. One intelligent model.</h2>
-                    <p>Categories currently supported by CNN V2.</p>
+                    <p>Categories currently supported by EfficientNet-B0.</p>
                   </div>
 
                   <span className="class-total">05 CLASSES</span>
