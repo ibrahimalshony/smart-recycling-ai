@@ -1,5 +1,5 @@
 # Vercel FastAPI runtime — ONNX CPU inference + Neon PostgreSQL persistence.
-fastapi==0.168.3
+fastapi==0.168.4
 python-multipart==0.0.37
 Pillow==13.0.0
 numpy==2.5.5
